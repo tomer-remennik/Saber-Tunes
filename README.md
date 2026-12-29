@@ -40,9 +40,6 @@ and changed playlists; so does starting the app.
 Install Rust 1.95 or newer from https://rustup.rs, then run
 `cargo build --release`. The program ends up in `target\release\SaberTunes.exe`.
 
-GitHub Actions builds and tests every push to `main`; the .exe is attached to
-the run. Pushing a tag like `v1.1.0` publishes it as a release.
-
 Two tests need real maps and are skipped without them. Point
 `SABERTUNES_TEST_DIR` (decoding and seeking) or `SABERTUNES_HASH_DIR` (playlist
 hashes) at a `CustomLevels` folder to run them.
