@@ -2,8 +2,10 @@ use crate::config::{self, Config, Fade, Repeat, SortBy};
 use crate::covers::Covers;
 use crate::icons::{self, Icon};
 use crate::library::{self, Index, Song};
+use crate::merge::Groups;
 use crate::player::{Cmd, Handle, State};
 use crate::playlists::Playlist;
+use crate::sound::{self, Pair};
 use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
     pos2, text::{LayoutJob, TextFormat, TextWrapping}, vec2,
@@ -11,6 +13,7 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -28,6 +31,20 @@ const ROW: f32 = 56.0;
 const PAD: f32 = 20.0;
 const SIDEBAR: f32 = 250.0;
 
+/// Songs being compared by sound, in the background.
+struct Compare {
+    updates: Receiver<(usize, usize, Option<Vec<Pair>>)>,
+    stop: Arc<AtomicBool>,
+    done: usize,
+    todo: usize,
+}
+
+impl Drop for Compare {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 enum Scan {
     Progress(usize),
     Done(Result<Index, String>),
@@ -43,7 +60,8 @@ struct Settings {
     /// `Auto` or `Fixed`, kept even while fading is switched off.
     kind: Fade,
     secs: f32,
-    strength: f32,
+    overlap: f32,
+    merge: bool,
 }
 
 pub struct App {
@@ -53,12 +71,21 @@ pub struct App {
     covers: Covers,
     /// Everything that's downloaded.
     library: Vec<Arc<Song>>,
+    /// Which maps are of the same song.
+    groups: Groups,
+    /// Maps that sound the same, as far as they've been compared.
+    pairs: Vec<Pair>,
+    compare: Option<Compare>,
     /// Playlists, with how many of their songs are downloaded.
     playlists: Vec<(Playlist, usize)>,
     /// Show the playlist in its own order rather than by a column.
     playlist_order: bool,
     /// The chosen playlist or everything, sorted as shown. This is what plays.
     songs: Vec<Arc<Song>>,
+    /// Number of songs outside any playlist.
+    all: usize,
+    /// How many maps `songs` was made from.
+    maps: usize,
     /// Indices into `songs` that match the search.
     shown: Vec<usize>,
     total_secs: f64,
@@ -89,7 +116,7 @@ impl App {
             covers: Covers::new(&cc.egui_ctx),
             player, media_error,
             thread: Some(thread),
-            library: vec![], playlists: vec![], playlist_order: true, songs: vec![], shown: vec![], total_secs: 0.0,
+            library: vec![], groups: Groups::default(), pairs: sound::known_pairs(&config::dir()), compare: None, all: 0, maps: 0, playlists: vec![], playlist_order: true, songs: vec![], shown: vec![], total_secs: 0.0,
             search: String::new(), scan: None, scanned: 0, scan_error: None, folder_dialog: None, settings: None,
             seeking: None, muted_from: None,
             scroll_to_current: false, scroll_to_top: false, restore: true, dirty_since: None,
@@ -111,22 +138,17 @@ impl App {
 
     fn use_index(&mut self, index: Index) {
         self.library = index.songs();
-        let have: HashMap<&str, ()> = self.library.iter().map(|s| (s.hash.as_str(), ())).collect();
-        self.playlists = index
-            .playlists
-            .into_iter()
-            .map(|p| {
-                let n = p.hashes.iter().filter(|h| have.contains_key(h.as_str())).count();
-                (p, n)
-            })
-            .collect();
-        self.gather();
+        self.playlists = index.playlists.into_iter().map(|p| (p, 0)).collect();
+        self.regroup();
         if self.restore && !self.library.is_empty() {
             self.restore = false;
             if let Some(last) = &self.config.last_song
                 && let Some(song) = self.library.iter().find(|s| s.audio == *last)
             {
-                self.player.send(Cmd::Cue(song.clone(), self.config.last_position));
+                // The merged entry, but playing the same audio as before.
+                let shown = self.songs.iter().find(|s| s.is(song));
+                let song = shown.map_or(song.clone(), |s| Arc::new(Song { audio: song.audio.clone(), ..Song::clone(s) }));
+                self.player.send(Cmd::Cue(song, self.config.last_position));
                 self.scroll_to_current = true;
             }
         }
@@ -137,15 +159,54 @@ impl App {
         self.playlists.iter().map(|(p, _)| p).find(|p| p.path == *path)
     }
 
+    /// Work out which maps belong together, and everything that follows from it.
+    fn regroup(&mut self) {
+        self.groups = if self.config.merge { Groups::find(&self.library, &self.pairs) } else { Groups::default() };
+        self.all = self.groups.merge(self.library.clone()).len();
+        let by_hash = self.by_hash();
+        let counts: Vec<usize> = self.playlists.iter().map(|(p, _)| self.groups.merge(pick(p, &by_hash)).len()).collect();
+        for ((_, n), count) in self.playlists.iter_mut().zip(counts) {
+            *n = count;
+        }
+        self.gather();
+    }
+
+    fn by_hash(&self) -> HashMap<String, Arc<Song>> {
+        self.library.iter().map(|s| (s.hash.clone(), s.clone())).collect()
+    }
+
+    /// Compare songs we haven't heard yet, unless that's already going on.
+    fn start_compare(&mut self, ctx: &egui::Context) {
+        if !self.config.merge || self.library.is_empty() || self.compare.is_some() {
+            return;
+        }
+        let (tx, updates) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (songs, stopped, ctx) = (self.library.clone(), stop.clone(), ctx.clone());
+        self.compare = Some(Compare { updates, stop, done: 0, todo: 0 });
+        std::thread::spawn(move || {
+            let tx = std::sync::Mutex::new(tx);
+            sound::update(&config::dir(), &songs, &stopped, |done, todo, pairs| {
+                let news = pairs.is_some();
+                let _ = tx.lock().unwrap().send((done, todo, pairs));
+                if news || done % 25 == 0 {
+                    ctx.request_repaint();
+                }
+            });
+            // Hanging up tells the window we're finished.
+            drop(tx);
+            ctx.request_repaint();
+        });
+    }
+
     /// Collect the songs of the chosen playlist (or all of them).
     fn gather(&mut self) {
-        self.songs = match self.playlist() {
+        let maps = match self.playlist() {
             None => self.library.clone(),
-            Some(list) => {
-                let by_hash: HashMap<&str, &Arc<Song>> = self.library.iter().map(|s| (s.hash.as_str(), s)).collect();
-                list.hashes.iter().filter_map(|h| by_hash.get(h.as_str()).copied().cloned()).collect()
-            }
+            Some(list) => pick(list, &self.by_hash()),
         };
+        self.maps = maps.len();
+        self.songs = self.groups.merge(maps);
         self.total_secs = self.songs.iter().map(|s| s.secs as f64).sum();
         self.resort();
     }
@@ -181,7 +242,29 @@ impl App {
         });
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
+        let mut pairs = None;
+        if let Some(c) = &mut self.compare {
+            loop {
+                match c.updates.try_recv() {
+                    Ok((done, todo, found)) => {
+                        (c.done, c.todo) = (done, todo);
+                        pairs = found.or(pairs);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(_) => {
+                        self.compare = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(pairs) = pairs
+            && pairs.len() != self.pairs.len()
+        {
+            self.pairs = pairs;
+            self.regroup();
+        }
         let mut finished = None;
         if let Some(rx) = &self.scan {
             while let Ok(msg) = rx.try_recv() {
@@ -194,7 +277,12 @@ impl App {
         if let Some(result) = finished {
             self.scan = None;
             match result {
-                Ok(index) => self.use_index(index),
+                Ok(index) => {
+                    self.use_index(index);
+                    // Start over if songs came or went.
+                    self.compare = None;
+                    self.start_compare(ctx);
+                }
                 Err(e) => self.scan_error = Some(e),
             }
         }
@@ -357,7 +445,7 @@ impl App {
         let left = row.left() + PAD;
         let p = ui.painter().clone();
         let name = self.playlist().map_or("All songs".to_string(), |l| l.title.clone());
-        let missing = self.playlist().map_or(0, |l| l.hashes.len().saturating_sub(self.songs.len()));
+        let missing = self.playlist().map_or(0, |l| l.hashes.len().saturating_sub(self.maps));
 
         let count = if self.scan.is_some() && self.songs.is_empty() {
             format!("Reading songs… {}", self.scanned)
@@ -365,7 +453,9 @@ impl App {
             format!("{} of {} songs", commas(self.shown.len()), commas(self.songs.len()))
         } else {
             let mut text = format!("{} song{}, {}", commas(self.songs.len()), if self.songs.len() == 1 { "" } else { "s" }, span(self.total_secs));
-            if missing > 0 {
+            if let Some(c) = self.compare.as_ref().filter(|c| c.todo > 20) {
+                text += &format!(" (finding duplicates, {}%)", c.done * 100 / c.todo);
+            } else if missing > 0 {
                 text += &format!(" ({} more not downloaded)", commas(missing));
             }
             text
@@ -480,17 +570,21 @@ impl App {
         ui.painter().hline(row.x_range().shrink(PAD), row.bottom(), Stroke::new(1.0, Color32::from_white_alpha(18)));
     }
 
+    /// With merging off, copies of the playing song are songs of their own.
+    fn is_current(&self, state: &State, song: &Song) -> bool {
+        state.song.as_ref().is_some_and(|c| c.audio == song.audio || (self.config.merge && c.is(song)))
+    }
+
     fn list(&mut self, ui: &mut Ui, state: &State) {
         if self.shown.is_empty() {
             return self.empty(ui);
         }
-        let current = state.song.as_ref().map(|s| &s.audio);
         let mut area = egui::ScrollArea::vertical().id_salt("songs").auto_shrink(false);
         if std::mem::take(&mut self.scroll_to_top) {
             area = area.vertical_scroll_offset(0.0);
         }
         if std::mem::take(&mut self.scroll_to_current)
-            && let Some(row) = self.shown.iter().position(|&i| Some(&self.songs[i].audio) == current)
+            && let Some(row) = self.shown.iter().position(|&i| self.is_current(state, &self.songs[i]))
         {
             area = area.vertical_scroll_offset((row as f32 * ROW - ui.available_height() / 2.0 + ROW / 2.0).max(0.0));
         }
@@ -501,7 +595,7 @@ impl App {
                 let song = self.songs[self.shown[n]].clone();
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
                 label_for(&resp, &format!("{} by {}", song.title, song.artist));
-                let here = Some(&song.audio) == current;
+                let here = self.is_current(state, &song);
                 let c = Columns::of(rect);
                 let hot = resp.hovered();
                 if hot {
@@ -531,6 +625,10 @@ impl App {
                 let length = if song.secs > 0.0 { clock(song.secs) } else { "–".into() };
                 ui.painter().text(c.length.right_center(), Align2::RIGHT_CENTER, length, FontId::proportional(13.0), DIM);
 
+                let mut resp = resp;
+                if song.copies.len() > 1 && ui.rect_contains_pointer(c.mapper) {
+                    resp = resp.on_hover_text(format!("{} maps by {}", song.copies.len(), song.mapper));
+                }
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.player.send(if here { Cmd::Toggle } else { Cmd::PlaySong(song) });
                 }
@@ -577,7 +675,8 @@ impl App {
             fading: fade != Fade::Off,
             kind: if fade == Fade::Fixed { Fade::Fixed } else { Fade::Auto },
             secs: self.config.fade_secs,
-            strength: self.config.fade_strength,
+            overlap: self.config.fade_overlap,
+            merge: self.config.merge,
         });
     }
 
@@ -620,6 +719,10 @@ impl App {
                 None => ui.label(RichText::new(" ").size(13.0)),
             };
             ui.add_space(8.0);
+            switch(ui, "Merge maps of the same song", &mut settings.merge);
+            ui.add_space(2.0);
+            ui.label(RichText::new("Finds copies by name and by sound, on this computer.").size(13.0).color(DIM));
+            ui.add_space(20.0);
             fade_settings(ui, &mut settings);
             ui.add_space(24.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -640,10 +743,18 @@ impl App {
         });
         if save {
             let fade = if settings.fading { settings.kind } else { Fade::Off };
-            let new = (fade, settings.secs, settings.strength);
-            if new != (self.config.fade, self.config.fade_secs, self.config.fade_strength) {
-                (self.config.fade, self.config.fade_secs, self.config.fade_strength) = new;
+            let new = (fade, settings.secs, settings.overlap);
+            if new != (self.config.fade, self.config.fade_secs, self.config.fade_overlap) {
+                (self.config.fade, self.config.fade_secs, self.config.fade_overlap) = new;
                 self.player.send(Cmd::Fade(new.0, new.1, new.2));
+                self.touch();
+            }
+            if settings.merge != self.config.merge {
+                self.config.merge = settings.merge;
+                self.compare = None;
+                self.regroup();
+                self.start_compare(ctx);
+                self.scroll_to_current = true;
                 self.touch();
             }
             if settings.folder == settings.old_folder {
@@ -663,6 +774,7 @@ impl App {
         if self.config.songs_folder.as_ref() != Some(&songs) {
             self.config.songs_folder = Some(songs);
             self.config.playlist = None;
+            self.compare = None;
             self.library.clear();
             self.playlists.clear();
             self.gather();
@@ -675,7 +787,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.add_space(16.0);
         let all = self.playlist().is_none();
-        if side_row(ui, "all", "All songs", Some(self.library.len()), 14.0, all, None).clicked() && !all {
+        if side_row(ui, "all", "All songs", Some(self.all), 14.0, all, None).clicked() && !all {
             self.choose_playlist(None);
         }
         if self.playlists.is_empty() {
@@ -737,7 +849,7 @@ impl App {
             title(ui, song, x, cy - 10.0, w, 14.5, TEXT);
             line(ui, &song.artist, x, cy + 11.0, w, 12.5, DIM);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if self.playlist().is_some() && !self.songs.iter().any(|s| s.audio == song.audio) {
+                if self.playlist().is_some() && !self.songs.iter().any(|s| s.is(song)) {
                     self.choose_playlist(None);
                     self.scroll_to_top = false;
                 } else if !self.search.is_empty() {
@@ -855,7 +967,7 @@ impl eframe::App for App {
                 crate::dark_title_bar(&**window);
             }
         }
-        self.poll();
+        self.poll(ctx);
         let state = self.player.state();
         if state.song.as_ref().map(|s| &s.audio) != self.config.last_song.as_ref() && state.song.is_some() {
             self.config.last_song = state.song.as_ref().map(|s| s.audio.clone());
@@ -959,6 +1071,11 @@ impl Columns {
             length: part(length - 60.0, length),
         }
     }
+}
+
+/// The playlist's songs that are downloaded, in its order.
+fn pick(list: &Playlist, by_hash: &HashMap<String, Arc<Song>>) -> Vec<Arc<Song>> {
+    list.hashes.iter().filter_map(|h| by_hash.get(h).cloned()).collect()
 }
 
 /// One line of the sidebar: a playlist with its song count, or a folder.
@@ -1092,21 +1209,26 @@ fn slider(ui: &Ui, id: &str, r: Rect, value: f32, enabled: bool) -> Response {
     resp
 }
 
-fn fade_settings(ui: &mut Ui, settings: &mut Settings) {
+/// A labelled on/off switch across the whole width.
+fn switch(ui: &mut Ui, text: &str, on: &mut bool) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Fade between songs", bold(14.0), TEXT);
-    let switch = Rect::from_min_max(pos2(row.right() - 42.0, row.top()), row.max);
-    let resp = ui.interact(switch, ui.scope_id().with("fade"), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, settings.fading, "Fade between songs"));
-    let on = ui.ctx().animate_bool(resp.id, settings.fading);
-    ui.painter().rect_filled(switch, 12.0, TRACK.lerp_to_gamma(ACCENT, on));
-    ui.painter().circle_filled(pos2(egui::lerp(switch.left() + 12.0..=switch.right() - 12.0, on), switch.center().y), 9.0, TEXT);
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, text, bold(14.0), TEXT);
+    let r = Rect::from_min_max(pos2(row.right() - 42.0, row.top()), row.max);
+    let resp = ui.interact(r, ui.scope_id().with(text), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, text));
+    let shown = ui.ctx().animate_bool(resp.id, *on);
+    ui.painter().rect_filled(r, 12.0, TRACK.lerp_to_gamma(ACCENT, shown));
+    ui.painter().circle_filled(pos2(egui::lerp(r.left() + 12.0..=r.right() - 12.0, shown), r.center().y), 9.0, TEXT);
     if resp.has_focus() {
-        icons::focus_ring(ui.painter(), switch, TEXT);
+        icons::focus_ring(ui.painter(), r, TEXT);
     }
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        settings.fading = !settings.fading;
+        *on = !*on;
     }
+}
+
+fn fade_settings(ui: &mut Ui, settings: &mut Settings) {
+    switch(ui, "Fade between songs", &mut settings.fading);
     ui.add_space(8.0);
     ui.add_enabled_ui(settings.fading, |ui| {
         ui.horizontal(|ui| {
@@ -1120,31 +1242,22 @@ fn fade_settings(ui: &mut Ui, settings: &mut Settings) {
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let bar = Rect::from_min_max(area.min + vec2(6.0, 3.0), area.max - vec2(104.0, 3.0));
         let auto = settings.kind == Fade::Auto;
-        let (least, most) = (1.0, 12.0);
-        let part = if auto { settings.strength } else { (settings.secs - least) / (most - least) };
+        let (least, most) = if auto { (2.0, 10.0) } else { (1.0, 20.0) };
+        let secs = if auto { &mut settings.overlap } else { &mut settings.secs };
+        let part = (*secs - least) / (most - least);
         let resp = slider(ui, "fade slider", bar, part, settings.fading);
-        label_for(&resp, if auto { "Fade strength" } else { "Fade length" });
+        label_for(&resp, if auto { "Overlap" } else { "Fade length" });
         if (resp.dragged() || resp.is_pointer_button_down_on() || resp.clicked())
             && let Some(p) = resp.interact_pointer_pos()
         {
             let part = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-            if auto {
-                settings.strength = (part * 20.0).round() / 20.0;
-            } else {
-                settings.secs = ((least + part * (most - least)) * 2.0).round() / 2.0;
-            }
+            *secs = ((least + part * (most - least)) * 2.0).round() / 2.0;
         }
-        let (value, about) = if auto {
-            let name = match settings.strength {
-                s if s < 0.34 => "Gentle",
-                s if s < 0.67 => "Medium",
-                _ => "Strong",
-            };
-            let style = crate::fade::Style::of(settings.strength);
-            (name.to_string(), format!("Fades for {:.0} to {:.0} seconds, longer when songs end or start quietly.", style.shortest, style.longest))
+        let value = format!("{secs} {}", if *secs == 1.0 { "second" } else { "seconds" });
+        let about = if auto {
+            format!("The next song joins in {value} before the last one goes quiet.")
         } else {
-            let unit = if settings.secs == 1.0 { "second" } else { "seconds" };
-            (format!("{} {unit}", settings.secs), "Always fades for this long.".to_string())
+            format!("Fades one song out and the next one in over {value}.")
         };
         let color = if settings.fading { TEXT } else { DIM };
         ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, value, FontId::proportional(13.0), color);

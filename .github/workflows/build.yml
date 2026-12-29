@@ -1,13 +1,14 @@
 name: Build and release
 
-# Every push to main that changes the app is tested, built and published as a
-# release. To choose the version yourself, raise `version` in Cargo.toml;
-# otherwise the last number of the newest release goes up by one.
-# Put [same release] in the commit message to update the newest release instead.
+# Every push to main that changes the app is tested, built for Windows and
+# Linux, and published as a release. To choose the version yourself, raise
+# `version` in Cargo.toml; otherwise the last number of the newest release goes
+# up by one. Put [same release] in the commit message to update the newest
+# release instead.
 on:
   push:
     branches: [main]
-    paths: ["src/**", "assets/**", "build.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/build.yml"]
+    paths: ["src/**", "assets/**", "linux/**", "build.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/build.yml"]
   pull_request:
   workflow_dispatch:
 
@@ -17,19 +18,16 @@ permissions:
 concurrency: release-${{ github.ref }}
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    env:
-      # Link the C runtime in, so the .exe runs without the Visual C++ redistributable.
-      RUSTFLAGS: -C target-feature=+crt-static
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: rustup update stable && rustup default stable
       - name: Pick the version
-        id: version
-        shell: bash
+        id: pick
         run: |
           version=$(sed -n 's/^version = "\([0-9.]*\)".*/\1/p' Cargo.toml | head -n 1)
           last=$(git tag -l 'v*' | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -n 1)
@@ -39,28 +37,70 @@ jobs:
           elif [ -n "$last" ] && [ "$newest" = "$last" ]; then
             version="${last%.*}.$((${last##*.} + 1))"
           fi
-          sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
-          cargo update --workspace
           echo "Building $version"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        # The older Ubuntu keeps the Linux version working on older systems too.
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      # On Windows, link the C runtime in, so the .exe runs without the Visual C++ redistributable.
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Set the version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo update --workspace
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SaberTunes
-          path: target/release/SaberTunes.exe
-      - name: Publish the release
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Pack
         shell: bash
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" target/release/SaberTunes.exe --clobber
-            # Point the tag at the code this .exe was built from.
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null \
-              || echo "::warning::The .exe was updated, but the tag $TAG still points at the older commit."
+          mkdir out
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/SaberTunes.exe out/
           else
-            gh release create "$TAG" target/release/SaberTunes.exe --target "$GITHUB_SHA" --title "SaberTunes $TAG" --generate-notes
+            mkdir SaberTunes
+            cp target/release/SaberTunes linux/SaberTunes.desktop linux/install.sh SaberTunes/
+            cp assets/icon.png SaberTunes/sabertunes.png
+            tar czf out/SaberTunes-linux-x86_64.tar.gz SaberTunes
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SaberTunes-${{ runner.os }}
+          path: out/*
+
+  release:
+    needs: [version, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+            # Point the tag at the code these files were built from.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null \
+              || echo "::warning::The files were updated, but the tag $TAG still points at the older commit."
+          else
+            gh release create "$TAG" out/* --target "$GITHUB_SHA" --title "SaberTunes $TAG" --generate-notes
           fi
         env:
-          TAG: ${{ steps.version.outputs.tag }}
+          TAG: v${{ needs.version.outputs.version }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

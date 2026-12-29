@@ -1,4 +1,5 @@
-//! Windows media controls: keyboard media keys, the volume flyout and headset buttons.
+//! The system's media controls (SMTC on Windows, MPRIS on Linux): keyboard media
+//! keys, headset buttons and the playing song in the volume flyout or panel.
 
 use crate::library::Song;
 use crate::player::Cmd;
@@ -6,19 +7,19 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-/// Talks to Windows on a thread of its own, so a slow cover can't stall playback.
+/// Talks to the system on a thread of its own, so a slow cover can't stall playback.
 pub struct Media {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     updates: Sender<Update>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Update {
     song: Option<(std::sync::Arc<Song>, f32)>,
     state: Option<(bool, Duration)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Media {
     pub fn new(hwnd: isize, tx: Sender<Cmd>, default_cover: PathBuf) -> Result<Self, String> {
         let mut inner = Controls::new(hwnd, tx, default_cover)?;
@@ -51,20 +52,20 @@ impl Media {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Controls {
     controls: souvlaki::MediaControls,
     default_cover: PathBuf,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Controls {
     fn new(hwnd: isize, tx: Sender<Cmd>, default_cover: PathBuf) -> Result<Self, String> {
         use souvlaki::{MediaControlEvent as E, SeekDirection};
         let mut controls = souvlaki::MediaControls::new(souvlaki::PlatformConfig {
             dbus_name: "sabertunes",
             display_name: "SaberTunes",
-            hwnd: Some(hwnd as *mut _),
+            hwnd: cfg!(windows).then_some(hwnd as *mut _),
         })
         .map_err(|e| e.to_string())?;
         controls
@@ -87,8 +88,7 @@ impl Controls {
     }
 
     fn song(&mut self, song: &Song, secs: f32) {
-        // Windows wants plain back-slashed paths here.
-        let url = |p: &PathBuf| format!("file://{}", p.to_string_lossy().replace('/', "\\"));
+        let url = |p: &PathBuf| cover_url(&p.to_string_lossy());
         let covers = [song.cover.as_ref().map(url), Some(url(&self.default_cover)), None];
         for cover in covers.iter().skip_while(|c| c.is_none()) {
             let done = self.controls.set_metadata(souvlaki::MediaMetadata {
@@ -114,13 +114,23 @@ impl Controls {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl Media {
     pub fn new(_: isize, _: Sender<Cmd>, _: PathBuf) -> Result<Self, String> {
         Ok(Self {})
     }
     pub fn song(&mut self, _: &Song, _: f32) {}
     pub fn state(&mut self, _: bool, _: Duration) {}
+}
+
+/// Windows wants plain back-slashed paths here; others want a real URL.
+#[cfg(any(windows, target_os = "linux"))]
+fn cover_url(path: &str) -> String {
+    if cfg!(windows) {
+        return format!("file://{}", path.replace('/', "\\"));
+    }
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b);
+    path.bytes().fold("file://".to_string(), |url, b| if safe(b) { url + &(b as char).to_string() } else { format!("{url}%{b:02X}") })
 }
 
 /// Plan B when Windows' media controls can't be set up: grab the media keys

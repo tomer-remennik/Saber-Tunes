@@ -7,9 +7,11 @@ mod fade;
 mod icons;
 mod library;
 mod media;
+mod merge;
 mod player;
 mod playlists;
 mod queue;
+mod sound;
 mod ui;
 
 use eframe::egui;
@@ -36,7 +38,7 @@ fn main() -> eframe::Result {
         .with_title("SaberTunes")
         .with_app_id("SaberTunes")
         .with_inner_size(config.window.unwrap_or([1220.0, 760.0]))
-        .with_min_inner_size([760.0, 460.0]);
+        .with_min_inner_size([760.0, 560.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(icon_png) {
         viewport = viewport.with_icon(icon);
     }
@@ -57,7 +59,7 @@ fn main() -> eframe::Result {
                 Err(e) => (None, Some(format!("Keyboard media keys aren't available: {e}"))),
             };
             let ctx = cc.egui_ctx.clone();
-            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, (config.fade, config.fade_secs, config.fade_strength), move || ctx.request_repaint());
+            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, (config.fade, config.fade_secs, config.fade_overlap), move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(cc, config, handle, thread, media_error)))
         }),
     )

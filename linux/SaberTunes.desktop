@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SaberTunes
+Comment=Play your Beat Saber custom songs
+Exec=sabertunes
+Icon=sabertunes
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=SaberTunes

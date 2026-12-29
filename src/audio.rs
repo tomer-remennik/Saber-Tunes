@@ -60,7 +60,7 @@ impl Output {
         if self.is_lost() {
             return Err(LoadError::Device("Audio device was disconnected".into()));
         }
-        let (player, fade_out, length) = self.prepare(path, start, 0.0, volume)?;
+        let (player, fade_out, length) = self.prepare(path, start, 0.0, 1.0, volume)?;
         if !play {
             player.pause();
         }
@@ -75,13 +75,13 @@ impl Output {
     /// Start the next song while the current one fades out underneath.
     pub fn mix_into(&mut self, path: &Path, mix: &Mix, volume: f32) -> Result<Option<Duration>, LoadError> {
         let start = Duration::from_secs_f32(mix.next_from);
-        let (player, fade_out, length) = self.prepare(path, start, mix.len, volume)?;
+        let (player, fade_out, length) = self.prepare(path, start, mix.len, mix.shape_in, volume)?;
         let rate = self.sink.config().sample_rate().get() as f32;
         let base = self.base.as_secs_f32();
         // A fade can't begin in the past, e.g. after seeking close to the end.
         let from = (mix.at - base).max(self.player.get_pos().as_secs_f32() + 0.01);
         let len = (mix.at + mix.len - base - from).max(0.05);
-        self.fade_out.schedule((from * rate) as u64, (len * rate) as u64);
+        self.fade_out.schedule((from * rate) as u64, (len * rate) as u64, mix.shape_out);
         self.outgoing = Some(std::mem::replace(&mut self.player, player));
         self.fade_out = fade_out;
         self.base = start;
@@ -89,7 +89,7 @@ impl Output {
     }
 
     /// A fresh Player per song, so there's no waiting for the old one to drain.
-    fn prepare(&self, path: &Path, start: Duration, fade_in: f32, volume: f32) -> Result<(Player, Arc<FadeOut>, Option<Duration>), LoadError> {
+    fn prepare(&self, path: &Path, start: Duration, fade_in: f32, shape: f32, volume: f32) -> Result<(Player, Arc<FadeOut>, Option<Duration>), LoadError> {
         // Read it all up front: no disk stalls while playing, and the game's
         // files are never held open.
         let bytes = std::fs::read(path).map_err(|e| LoadError::Song(e.to_string()))?;
@@ -98,7 +98,7 @@ impl Output {
         let fade_out = FadeOut::new();
         let player = Player::connect_new(self.sink.mixer());
         player.set_volume(volume);
-        player.append(Faded::new(source, (fade_in * rate.get() as f32) as u64, fade_out.clone()));
+        player.append(Faded::new(source, (fade_in * rate.get() as f32) as u64, shape, fade_out.clone()));
         Ok((player, fade_out, length))
     }
 

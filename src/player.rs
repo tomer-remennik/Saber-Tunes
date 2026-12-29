@@ -29,7 +29,7 @@ pub enum Cmd {
     Volume(f32),
     Shuffle(bool),
     Repeat(Repeat),
-    /// Kind of fade, length of a fixed one, strength of an automatic one.
+    /// Kind of fade, length of a fixed one, overlap of an automatic one.
     Fade(Fade, f32, f32),
     /// How loud the ends of a song are, measured in the background.
     Measured(PathBuf, Option<Loudness>),
@@ -221,7 +221,7 @@ impl Core {
                 self.queue.repeat = r;
                 self.publish(None);
             }
-            Cmd::Fade(fade, secs, strength) => self.fade = (fade, secs, strength),
+            Cmd::Fade(fade, secs, overlap) => self.fade = (fade, secs, overlap),
             Cmd::Measured(path, loudness) => {
                 self.measured.insert(path, loudness.map(Arc::new));
             }
@@ -271,12 +271,13 @@ impl Core {
 
     fn fade_when_due(&mut self) {
         self.mix_at = None;
-        let (fade, secs, strength) = self.fade;
+        let (fade, secs, overlap) = self.fade;
+        let secs = if fade == Fade::Auto { overlap } else { secs };
         let Some(song) = self.song.clone().filter(|_| fade != Fade::Off) else { return };
         let next = if self.queue.repeat == Repeat::One { Some(song.clone()) } else { self.queue.upcoming() };
         let Some(next) = next else { return };
         let (Some(ends), Some(starts)) = (self.loudness_of(&song.audio), self.loudness_of(&next.audio)) else { return };
-        let Some(mix) = Mix::plan(fade, secs, strength, &ends, &starts) else { return };
+        let Some(mix) = Mix::plan(fade, secs, &ends, &starts) else { return };
         if self.now().as_secs_f32() < mix.at {
             self.mix_at = Some(mix.at);
             return;

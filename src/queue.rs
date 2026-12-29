@@ -32,18 +32,26 @@ impl Queue {
     /// The library or its sorting changed: keep the current song and, when
     /// shuffled, the history and what's still to come.
     pub fn set_order(&mut self, order: Vec<Arc<Song>>) {
-        let current = self.current().map(|s| s.audio.clone());
+        let current = self.current().cloned();
         self.order = order;
         self.next_round = None;
         if self.shuffle && !self.play.is_empty() {
-            let mut fresh: HashMap<PathBuf, Arc<Song>> = self.order.iter().map(|s| (s.audio.clone(), s.clone())).collect();
-            self.play = self.play.iter().filter_map(|s| fresh.remove(&s.audio)).collect();
+            // Songs may have been merged or split since: match them by any of their maps.
+            let mut places: HashMap<&PathBuf, usize> = HashMap::new();
+            for (i, s) in self.order.iter().enumerate() {
+                places.extend(s.copies.iter().chain([&s.audio]).map(|p| (p, i)));
+            }
+            let mut used = HashSet::new();
+            self.play = self
+                .play
+                .iter()
+                .filter_map(|s| s.copies.iter().chain([&s.audio]).find_map(|p| places.get(p)))
+                .filter(|i| used.insert(**i))
+                .map(|i| self.order[*i].clone())
+                .collect();
             self.locate(current);
             let first = self.cursor.map_or(0, |c| c + 1);
-            let new: Vec<_> = {
-                let left: HashSet<_> = fresh.into_keys().collect();
-                self.order.iter().filter(|s| left.contains(&s.audio)).cloned().collect()
-            };
+            let new: Vec<_> = (0..self.order.len()).filter(|i| !used.contains(i)).map(|i| self.order[i].clone()).collect();
             if !new.is_empty() {
                 self.play.extend(new);
                 self.shuffle_from(first);
@@ -56,13 +64,13 @@ impl Queue {
     pub fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
         self.next_round = None;
-        let current = self.current().map(|s| s.audio.clone());
+        let current = self.current().cloned();
         self.rebuild(current);
     }
 
     /// Point at a specific song (the user picked it).
     pub fn select(&mut self, song: &Arc<Song>) -> bool {
-        let Some(found) = self.play.iter().position(|s| s.audio == song.audio) else { return false };
+        let Some(found) = self.play.iter().position(|s| s.is(song)) else { return false };
         match self.cursor {
             // Move it to be next in the shuffle, so "previous" still goes back.
             Some(c) if self.shuffle && found != c => {
@@ -123,7 +131,7 @@ impl Queue {
         self.shuffle_from(0);
         let mut round = std::mem::replace(&mut self.play, before);
         // Don't start the new round with the song that just ended.
-        if round.len() > 1 && last.is_some_and(|l| l.audio == round[0].audio) {
+        if round.len() > 1 && last.is_some_and(|l| l.is(&round[0])) {
             let end = round.len() - 1;
             round.swap(0, end);
         }
@@ -142,7 +150,7 @@ impl Queue {
         self.current().cloned()
     }
 
-    fn rebuild(&mut self, current: Option<PathBuf>) {
+    fn rebuild(&mut self, current: Option<Arc<Song>>) {
         self.play = self.order.clone();
         self.locate(current);
         if self.shuffle {
@@ -156,8 +164,12 @@ impl Queue {
         }
     }
 
-    fn locate(&mut self, current: Option<PathBuf>) {
-        self.cursor = current.and_then(|p| self.play.iter().position(|s| s.audio == p));
+    fn locate(&mut self, current: Option<Arc<Song>>) {
+        self.cursor = current.and_then(|c| {
+            // The very same map if it's there, else whatever it was merged into.
+            let same = self.play.iter().position(|s| s.audio == c.audio);
+            same.or_else(|| self.play.iter().position(|s| s.is(&c)))
+        });
     }
 
     fn shuffle_from(&mut self, start: usize) {
@@ -227,6 +239,26 @@ mod tests {
         assert_eq!(t(q.current().cloned()), here);
         q.set_shuffle(false);
         assert_eq!(t(q.current().cloned()), here);
+    }
+
+    #[test]
+    fn merging_keeps_the_place() {
+        for shuffle in [false, true] {
+            let mut q = Queue::new(shuffle, Repeat::All);
+            let l = songs(30);
+            q.set_order(l.clone());
+            for _ in 0..10 {
+                q.next();
+            }
+            let here = q.current().cloned().unwrap();
+            // Every song gets merged with the one before it.
+            let pairs: Vec<Arc<Song>> = l.chunks(2).map(|c| Arc::new(Song { copies: c.iter().map(|s| s.audio.clone()).collect(), ..Song::clone(&c[0]) })).collect();
+            q.set_order(pairs);
+            assert_eq!(q.play.len(), 15);
+            assert!(q.current().unwrap().is(&here));
+            q.set_order(l);
+            assert_eq!(q.play.len(), 30);
+        }
     }
 
     #[test]

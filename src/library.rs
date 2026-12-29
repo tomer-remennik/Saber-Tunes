@@ -25,9 +25,19 @@ pub struct Song {
     pub added: u64,
     /// The map hash that playlists refer to, upper case.
     pub hash: String,
+    /// Audio of every map this stands for, when several were merged.
+    #[serde(skip)]
+    pub copies: Vec<PathBuf>,
     /// Lower-case text used for searching.
     #[serde(skip)]
     pub haystack: String,
+}
+
+impl Song {
+    /// Is this the same entry, even if one of them has more maps merged into it?
+    pub fn is(&self, other: &Song) -> bool {
+        self.audio == other.audio || self.copies.contains(&other.audio) || other.copies.contains(&self.audio)
+    }
 }
 
 /// Remembers what each folder contained so later starts are instant.
@@ -115,9 +125,15 @@ pub fn detect() -> Option<PathBuf> {
         });
         found.extend(others.into_iter().rev());
     }
-    for drive in ["C:/Program Files (x86)/Steam", "D:/SteamLibrary", "E:/SteamLibrary", "D:/Steam"] {
-        found.push(Path::new(drive).join("steamapps/common/Beat Saber"));
+    let mut steam: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        steam.extend(["C:/Program Files (x86)/Steam", "D:/SteamLibrary", "E:/SteamLibrary", "D:/Steam"].map(PathBuf::from));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        // Regular, older and Flatpak Steam.
+        let places = [".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"];
+        steam.extend(places.map(|p| Path::new(&home).join(p)));
     }
+    found.extend(steam.into_iter().map(|s| s.join("steamapps/common/Beat Saber")));
     found
         .into_iter()
         .map(|p| p.join("Beat Saber_Data").join("CustomLevels"))
@@ -242,8 +258,8 @@ fn parse_info(dir: &Path, raw: &[u8]) -> Option<(Song, Vec<String>)> {
         }
         (get("/audio/songFilename"), get("/coverImageFilename"), get("/song/title"), get("/song/subTitle"), get("/song/author"), mappers.join(", "))
     };
-    let audio = inside(dir, &audio)?;
-    let cover = inside(dir, &cover).filter(|c| c.is_file());
+    let audio = any_case(inside(dir, &audio)?);
+    let cover = inside(dir, &cover).map(any_case).filter(|c| c.is_file());
     let list = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_array()).cloned().unwrap_or_default();
     let name = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string();
     let parts: Vec<String> = if v2 {
@@ -260,6 +276,16 @@ fn parse_info(dir: &Path, raw: &[u8]) -> Option<(Song, Vec<String>)> {
         ..Default::default()
     };
     Some((song, parts))
+}
+
+/// Windows doesn't care about capitals in file names, so some maps get them wrong.
+fn any_case(path: PathBuf) -> PathBuf {
+    if cfg!(windows) || path.exists() {
+        return path;
+    }
+    let entries = path.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    entries.map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name)).unwrap_or(path)
 }
 
 /// Maps come from the internet, so a file name in one must stay inside its folder.

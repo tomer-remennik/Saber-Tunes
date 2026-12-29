@@ -23,7 +23,7 @@ pub enum SortBy {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Fade {
     Off,
-    /// Overlap the quiet parts, however long they are.
+    /// Let the song end by itself, with the next one coming in underneath.
     #[default]
     Auto,
     /// Always the same length.
@@ -40,8 +40,10 @@ pub struct Config {
     pub fade: Fade,
     /// Length of a fixed fade, in seconds.
     pub fade_secs: f32,
-    /// Strength of an automatic fade, 0 (gentle) to 1 (strong).
-    pub fade_strength: f32,
+    /// How long songs overlap in an automatic fade, in seconds.
+    pub fade_overlap: f32,
+    /// Show maps of the same song as one.
+    pub merge: bool,
     pub sort: SortBy,
     pub descending: bool,
     pub last_song: Option<PathBuf>,
@@ -62,7 +64,8 @@ impl Default for Config {
             repeat: Repeat::All,
             fade: Fade::Auto,
             fade_secs: 5.0,
-            fade_strength: 0.3,
+            fade_overlap: 5.0,
+            merge: true,
             sort: SortBy::Added,
             descending: true,
             last_song: None,
