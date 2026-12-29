@@ -3,6 +3,7 @@ name: Build and release
 # Every push to main that changes the app is tested, built and published as a
 # release. To choose the version yourself, raise `version` in Cargo.toml;
 # otherwise the last number of the newest release goes up by one.
+# Put [same release] in the commit message to update the newest release instead.
 on:
   push:
     branches: [main]
@@ -33,7 +34,9 @@ jobs:
           version=$(sed -n 's/^version = "\([0-9.]*\)".*/\1/p' Cargo.toml | head -n 1)
           last=$(git tag -l 'v*' | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -n 1)
           newest=$(printf '%s\n' "$version" "$last" | sort -V | tail -n 1)
-          if [ -n "$last" ] && [ "$newest" = "$last" ]; then
+          if [ -n "$last" ] && git log -1 --format=%B "$GITHUB_SHA" | grep -qF '[same release]'; then
+            version=$last
+          elif [ -n "$last" ] && [ "$newest" = "$last" ]; then
             version="${last%.*}.$((${last##*.} + 1))"
           fi
           sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
@@ -49,7 +52,15 @@ jobs:
       - name: Publish the release
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: bash
-        run: gh release create "$TAG" target/release/SaberTunes.exe --target "$GITHUB_SHA" --title "SaberTunes $TAG" --generate-notes
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" target/release/SaberTunes.exe --clobber
+            # Point the tag at the code this .exe was built from.
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true > /dev/null \
+              || echo "::warning::The .exe was updated, but the tag $TAG still points at the older commit."
+          else
+            gh release create "$TAG" target/release/SaberTunes.exe --target "$GITHUB_SHA" --title "SaberTunes $TAG" --generate-notes
+          fi
         env:
           TAG: ${{ steps.version.outputs.tag }}
           GH_TOKEN: ${{ github.token }}

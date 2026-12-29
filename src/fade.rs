@@ -16,54 +16,71 @@ const LOOK: f32 = 20.0;
 const SLICE: f32 = 0.05;
 /// Anything below this counts as silence (dBFS).
 const SILENCE: f32 = -55.0;
-/// This far below the song's usual level counts as quiet (dB).
-const QUIET: f32 = 18.0;
-/// Longest quiet stretch that is overlapped at either end.
-const LONGEST: f32 = 8.0;
+/// What an automatic fade does at a given strength, from 0 (gentle) to 1 (strong).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    /// Shortest and longest overlap, in seconds.
+    pub shortest: f32,
+    pub longest: f32,
+    /// How far below the song's usual level counts as quiet (dB). Gentle fades
+    /// wait until the music has nearly died away.
+    quiet: f32,
+}
+
+impl Style {
+    pub fn of(strength: f32) -> Self {
+        let between = |gentle: f32, strong: f32| gentle + (strong - gentle) * strength.clamp(0.0, 1.0);
+        Self { shortest: between(2.0, 5.0), longest: between(4.0, 12.0), quiet: between(36.0, 14.0) }
+    }
+}
+
+/// How loud a song is near its start and end.
+#[derive(Clone, Debug)]
+pub struct Loudness {
+    head: Vec<f32>,
+    tail: Vec<f32>,
+    /// Where `tail` begins, and how long the song is, in seconds.
+    tail_from: f32,
+    secs: f32,
+}
 
 /// Landmarks of a song, in seconds from its start.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Edges {
+struct Edges {
     /// First sound.
-    pub start: f32,
+    start: f32,
     /// First properly loud moment.
-    pub full: f32,
+    full: f32,
     /// End of the last properly loud moment.
-    pub quiet: f32,
+    quiet: f32,
     /// Last sound.
-    pub end: f32,
+    end: f32,
 }
 
-impl Edges {
+impl Loudness {
     pub fn measure(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let secs = crate::audio::decoder(bytes.clone()).ok()?.total_duration()?.as_secs_f32();
-        let head = levels(bytes.clone(), 0.0)?;
-        let from = (secs - LOOK).max(0.0);
-        let tail = levels(bytes, from)?;
-        Some(Self::find(&head, &tail, from, secs))
+        let tail_from = (secs - LOOK).max(0.0);
+        Some(Self { head: levels(bytes.clone(), 0.0)?, tail: levels(bytes, tail_from)?, tail_from, secs })
     }
 
-    fn find(head: &[f32], tail: &[f32], tail_from: f32, secs: f32) -> Self {
-        let mut all: Vec<f32> = head.iter().chain(tail).copied().collect();
+    fn edges(&self, quiet: f32) -> Edges {
+        let mut all: Vec<f32> = self.head.iter().chain(&self.tail).copied().collect();
         all.sort_by(f32::total_cmp);
         let usual = all.get(all.len() * 9 / 10).copied().unwrap_or(-100.0);
-        let loud = (usual - QUIET).max(SILENCE + 5.0);
-        let first = |over: f32| head.iter().position(|l| *l > over).map(|i| i as f32 * SLICE);
-        let last = |over: f32| tail.iter().rposition(|l| *l > over).map(|i| (tail_from + (i + 1) as f32 * SLICE).min(secs));
+        let loud = (usual - quiet).max(SILENCE + 5.0);
+        let first = |over: f32| self.head.iter().position(|l| *l > over).map(|i| i as f32 * SLICE);
+        let last = |over: f32| self.tail.iter().rposition(|l| *l > over).map(|i| (self.tail_from + (i + 1) as f32 * SLICE).min(self.secs));
         let start = first(SILENCE).unwrap_or(0.0);
-        let end = last(SILENCE).unwrap_or(secs).max(start);
-        Self {
+        let end = last(SILENCE).unwrap_or(self.secs).max(start);
+        Edges {
             start,
             // No loud part within reach: it's quiet for at least that long.
-            full: first(loud).unwrap_or(LOOK.min(secs)).max(start),
-            quiet: last(loud).unwrap_or(tail_from).clamp(start, end),
+            full: first(loud).unwrap_or(LOOK.min(self.secs)).max(start),
+            quiet: last(loud).unwrap_or(self.tail_from).clamp(start, end),
             end,
         }
-    }
-
-    fn length(&self) -> f32 {
-        self.end - self.start
     }
 }
 
@@ -82,37 +99,30 @@ fn levels(bytes: Vec<u8>, from: f32) -> Option<Vec<f32>> {
 /// How to get from one song to the next. Positions are in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mix {
-    /// Start the next song when the current one gets here...
+    /// Start the next song, and start lowering this one, here...
     pub at: f32,
     /// ...from this point in the next song,
     pub next_from: f32,
-    pub fade_in: f32,
-    /// and fade the current one out over this stretch.
-    pub fade_out_from: f32,
-    pub fade_out: f32,
+    /// with one going down and the other coming up over this long.
+    pub len: f32,
 }
 
 impl Mix {
-    pub fn plan(fade: Fade, secs: f32, now: &Edges, next: &Edges) -> Option<Self> {
+    /// `secs` is the length of a fixed fade, `strength` that of an automatic one.
+    pub fn plan(fade: Fade, secs: f32, strength: f32, now: &Loudness, next: &Loudness) -> Option<Self> {
+        let style = Style::of(strength);
+        let (now, next) = (now.edges(style.quiet), next.edges(style.quiet));
+        let len = match fade {
+            Fade::Off => return None,
+            Fade::Fixed => secs,
+            // As long as the quiet parts last. Songs without any still get a
+            // proper fade rather than a cut.
+            Fade::Auto => (now.end - now.quiet + next.full - next.start).clamp(style.shortest, style.longest),
+        };
         // Never let a fade eat most of a short song.
-        let most = now.length().min(next.length()) / 3.0;
-        match fade {
-            Fade::Off => None,
-            Fade::Fixed => {
-                let len = secs.min(most).max(0.05);
-                let at = now.end - len;
-                Some(Self { at, next_from: next.start, fade_in: len, fade_out_from: at, fade_out: len })
-            }
-            Fade::Auto => {
-                // Lay the quiet intro over the last loud moments, so the next song
-                // gets going just as this one dies away. Without quiet parts this
-                // comes down to a quick, gapless change.
-                let intro = (next.full - next.start).min(LONGEST).min(most);
-                let outro = (now.end - now.quiet).clamp(0.4, LONGEST).min(most.max(0.05));
-                let from = now.end - outro;
-                Some(Self { at: from - intro, next_from: next.start, fade_in: intro.clamp(0.02, 1.0), fade_out_from: from, fade_out: outro })
-            }
-        }
+        let most = (now.end - now.start).min(next.end - next.start) / 3.0;
+        let len = len.min(most).max(0.05);
+        Some(Self { at: now.end - len, next_from: next.start, len })
     }
 }
 
@@ -198,33 +208,39 @@ mod tests {
         (a - b).abs() < 0.06
     }
 
+    fn song(head: &[(usize, f32)], tail: &[(usize, f32)]) -> Loudness {
+        let part = |spec: &[(usize, f32)]| spec.iter().flat_map(|&(n, l)| vec![l; n]).collect();
+        Loudness { head: part(head), tail: part(tail), tail_from: 80.0, secs: 100.0 }
+    }
+
+    /// 2 s silence, 3 s quiet, loud until 95 s, quiet until 99 s, silence.
+    fn soft() -> Loudness {
+        song(&[(40, -100.0), (60, -35.0), (300, -10.0)], &[(300, -10.0), (80, -35.0), (20, -100.0)])
+    }
+
     #[test]
     fn finds_silence_and_quiet_parts() {
-        // 2 s silence, 3 s quiet, then loud; loud until 5 s before the end, quiet for 4 s, silence for 1 s.
-        let part = |spec: &[(usize, f32)]| spec.iter().flat_map(|&(n, l)| vec![l; n]).collect::<Vec<_>>();
-        let head = part(&[(40, -100.0), (60, -40.0), (300, -10.0)]);
-        let tail = part(&[(300, -10.0), (80, -40.0), (20, -100.0)]);
-        let e = Edges::find(&head, &tail, 80.0, 100.0);
+        let e = soft().edges(18.0);
         assert!(close(e.start, 2.0) && close(e.full, 5.0) && close(e.quiet, 95.0) && close(e.end, 99.0), "{e:?}");
         // All silence must not produce nonsense.
-        let e = Edges::find(&[-100.0; 400], &[-100.0; 400], 80.0, 100.0);
+        let e = song(&[(400, -100.0)], &[(400, -100.0)]).edges(18.0);
         assert!(e.start == 0.0 && e.end == 100.0 && e.quiet >= e.start && e.full <= e.end, "{e:?}");
     }
 
     #[test]
     fn plans() {
-        let a = Edges { start: 2.0, full: 5.0, quiet: 95.0, end: 99.0 };
-        let abrupt = Edges { start: 0.5, full: 0.5, quiet: 60.0, end: 60.0 };
-        // The next song gets loud (3 s in) exactly where this one goes quiet.
-        let m = Mix::plan(Fade::Auto, 5.0, &a, &a).unwrap();
-        assert!(close(m.at + 3.0, 95.0) && m.next_from == 2.0 && close(m.fade_out_from + m.fade_out, 99.0), "{m:?}");
-        let m = Mix::plan(Fade::Auto, 5.0, &abrupt, &abrupt).unwrap();
-        assert!(close(m.at, 59.6) && m.next_from == 0.5, "{m:?}");
-        let m = Mix::plan(Fade::Fixed, 5.0, &a, &abrupt).unwrap();
-        assert!(close(m.at, 94.0) && m.fade_in == 5.0 && m.fade_out == 5.0, "{m:?}");
-        let tiny = Edges { start: 0.0, full: 0.0, quiet: 3.0, end: 3.0 };
-        assert!(close(Mix::plan(Fade::Fixed, 12.0, &tiny, &a).unwrap().fade_out, 1.0));
-        assert!(Mix::plan(Fade::Off, 5.0, &a, &a).is_none());
+        let abrupt = song(&[(400, -10.0)], &[(400, -10.0)]);
+        let auto = |strength, now: &Loudness, next: &Loudness| Mix::plan(Fade::Auto, 5.0, strength, now, next).unwrap();
+        // Quiet parts of 4 s and 3 s, but a gentle fade doesn't count them yet.
+        assert!(close(auto(0.0, &soft(), &soft()).len, 2.0));
+        let m = auto(1.0, &soft(), &soft());
+        assert!(close(m.len, 7.0) && close(m.at, 92.0) && close(m.next_from, 2.0), "{m:?}");
+        // Never a cut, and stronger is never shorter.
+        let lens: Vec<f32> = (0..=10).map(|i| auto(i as f32 / 10.0, &abrupt, &abrupt).len).collect();
+        assert!(lens[0] >= 2.0 && lens.windows(2).all(|w| w[0] <= w[1]), "{lens:?}");
+        let m = Mix::plan(Fade::Fixed, 6.0, 0.0, &soft(), &abrupt).unwrap();
+        assert!(close(m.at, 93.0) && close(m.len, 6.0) && m.next_from == 0.0, "{m:?}");
+        assert!(Mix::plan(Fade::Off, 5.0, 0.5, &soft(), &soft()).is_none());
     }
 
     #[test]
@@ -247,9 +263,10 @@ mod tests {
         let Some(root) = std::env::var_os("SABERTUNES_TEST_DIR") else { return };
         for song in crate::library::scan(Path::new(&root), None, |_| {}) {
             let t = std::time::Instant::now();
-            let e = Edges::measure(&song.audio).unwrap();
-            println!("{:32} of {:6.1}s {e:.1?} in {}ms", song.title, song.secs, t.elapsed().as_millis());
-            assert!(e.start <= e.full && e.quiet <= e.end && e.start < e.end);
+            let l = Loudness::measure(&song.audio).unwrap();
+            let lens = [0.0, 0.3, 0.6, 1.0].map(|v| Mix::plan(Fade::Auto, 5.0, v, &l, &l).unwrap().len);
+            println!("{:32} {:.1?} fades {lens:.1?} in {}ms", song.title, l.edges(Style::of(0.3).quiet), t.elapsed().as_millis());
+            assert!(lens.windows(2).all(|w| w[0] <= w[1]));
         }
     }
 }

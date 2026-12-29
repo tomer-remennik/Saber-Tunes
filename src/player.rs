@@ -3,7 +3,7 @@
 
 use crate::audio::{LoadError, Output};
 use crate::config::{Fade, Repeat};
-use crate::fade::{Edges, Mix};
+use crate::fade::{Loudness, Mix};
 use crate::library::Song;
 use crate::media::Media;
 use crate::queue::Queue;
@@ -29,9 +29,10 @@ pub enum Cmd {
     Volume(f32),
     Shuffle(bool),
     Repeat(Repeat),
-    Fade(Fade, f32),
-    /// Where a song's music starts and ends, measured in the background.
-    Edges(PathBuf, Option<Edges>),
+    /// Kind of fade, length of a fixed one, strength of an automatic one.
+    Fade(Fade, f32, f32),
+    /// How loud the ends of a song are, measured in the background.
+    Measured(PathBuf, Option<Loudness>),
     Quit,
 }
 
@@ -80,7 +81,7 @@ pub fn spawn(
     volume: f32,
     shuffle: bool,
     repeat: Repeat,
-    fade: (Fade, f32),
+    fade: (Fade, f32, f32),
     wake: impl Fn() + Send + 'static,
 ) -> (Handle, std::thread::JoinHandle<()>) {
     let state = Arc::new(Mutex::new(State {
@@ -93,7 +94,7 @@ pub fn spawn(
         queue: Queue::new(shuffle, repeat),
         volume, out: None, song: None, secs: 0.0, position: Duration::ZERO, playing: false, loaded: false,
         paused_at: Instant::now(),
-        fade, measure, edges: HashMap::new(), mix_at: None, last_moved: (Duration::ZERO, Instant::now()),
+        fade, measure, measured: HashMap::new(), mix_at: None, last_moved: (Duration::ZERO, Instant::now()),
     };
     let thread = std::thread::Builder::new().name("player".into()).spawn(move || core.run()).expect("player thread");
     (handle, thread)
@@ -104,8 +105,8 @@ fn measurer(tx: Sender<Cmd>) -> Sender<PathBuf> {
     let (ask, asked) = channel::<PathBuf>();
     std::thread::spawn(move || {
         while let Ok(path) = asked.recv() {
-            let edges = Edges::measure(&path);
-            if tx.send(Cmd::Edges(path, edges)).is_err() {
+            let loudness = Loudness::measure(&path);
+            if tx.send(Cmd::Measured(path, loudness)).is_err() {
                 return;
             }
         }
@@ -134,10 +135,10 @@ struct Core {
     /// Whether `out` currently holds `song`.
     loaded: bool,
     paused_at: Instant,
-    fade: (Fade, f32),
+    fade: (Fade, f32, f32),
     measure: Sender<PathBuf>,
     /// Measured songs; `None` while waiting or when it didn't work.
-    edges: HashMap<PathBuf, Option<Edges>>,
+    measured: HashMap<PathBuf, Option<Arc<Loudness>>>,
     /// Position at which the next song comes in, when known.
     mix_at: Option<f32>,
     /// Last playback position and when it was first seen.
@@ -220,9 +221,9 @@ impl Core {
                 self.queue.repeat = r;
                 self.publish(None);
             }
-            Cmd::Fade(fade, secs) => self.fade = (fade, secs),
-            Cmd::Edges(path, edges) => {
-                self.edges.insert(path, edges);
+            Cmd::Fade(fade, secs, strength) => self.fade = (fade, secs, strength),
+            Cmd::Measured(path, loudness) => {
+                self.measured.insert(path, loudness.map(Arc::new));
             }
             Cmd::Quit => {}
         }
@@ -270,12 +271,12 @@ impl Core {
 
     fn fade_when_due(&mut self) {
         self.mix_at = None;
-        let (fade, secs) = self.fade;
+        let (fade, secs, strength) = self.fade;
         let Some(song) = self.song.clone().filter(|_| fade != Fade::Off) else { return };
         let next = if self.queue.repeat == Repeat::One { Some(song.clone()) } else { self.queue.upcoming() };
         let Some(next) = next else { return };
-        let (Some(ends), Some(starts)) = (self.edges_of(&song.audio), self.edges_of(&next.audio)) else { return };
-        let Some(mix) = Mix::plan(fade, secs, &ends, &starts) else { return };
+        let (Some(ends), Some(starts)) = (self.loudness_of(&song.audio), self.loudness_of(&next.audio)) else { return };
+        let Some(mix) = Mix::plan(fade, secs, strength, &ends, &starts) else { return };
         if self.now().as_secs_f32() < mix.at {
             self.mix_at = Some(mix.at);
             return;
@@ -296,15 +297,15 @@ impl Core {
         }
     }
 
-    /// Known edges of a song, or start finding them.
-    fn edges_of(&mut self, path: &Path) -> Option<Edges> {
-        if let Some(known) = self.edges.get(path) {
-            return *known;
+    /// How loud the ends of a song are, if known; otherwise go and find out.
+    fn loudness_of(&mut self, path: &Path) -> Option<Arc<Loudness>> {
+        if let Some(known) = self.measured.get(path) {
+            return known.clone();
         }
-        if self.edges.len() > 500 {
-            self.edges.clear();
+        if self.measured.len() > 200 {
+            self.measured.clear();
         }
-        self.edges.insert(path.to_path_buf(), None);
+        self.measured.insert(path.to_path_buf(), None);
         let _ = self.measure.send(path.to_path_buf());
         None
     }

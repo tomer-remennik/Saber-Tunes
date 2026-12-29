@@ -75,12 +75,12 @@ impl Output {
     /// Start the next song while the current one fades out underneath.
     pub fn mix_into(&mut self, path: &Path, mix: &Mix, volume: f32) -> Result<Option<Duration>, LoadError> {
         let start = Duration::from_secs_f32(mix.next_from);
-        let (player, fade_out, length) = self.prepare(path, start, mix.fade_in, volume)?;
+        let (player, fade_out, length) = self.prepare(path, start, mix.len, volume)?;
         let rate = self.sink.config().sample_rate().get() as f32;
         let base = self.base.as_secs_f32();
         // A fade can't begin in the past, e.g. after seeking close to the end.
-        let from = (mix.fade_out_from - base).max(self.player.get_pos().as_secs_f32() + 0.01);
-        let len = (mix.fade_out_from + mix.fade_out - base - from).max(0.05);
+        let from = (mix.at - base).max(self.player.get_pos().as_secs_f32() + 0.01);
+        let len = (mix.at + mix.len - base - from).max(0.05);
         self.fade_out.schedule((from * rate) as u64, (len * rate) as u64);
         self.outgoing = Some(std::mem::replace(&mut self.player, player));
         self.fade_out = fade_out;

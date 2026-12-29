@@ -57,7 +57,7 @@ fn main() -> eframe::Result {
                 Err(e) => (None, Some(format!("Keyboard media keys aren't available: {e}"))),
             };
             let ctx = cc.egui_ctx.clone();
-            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, (config.fade, config.fade_secs), move || ctx.request_repaint());
+            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, (config.fade, config.fade_secs, config.fade_strength), move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(cc, config, handle, thread, media_error)))
         }),
     )

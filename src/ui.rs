@@ -43,6 +43,7 @@ struct Settings {
     /// `Auto` or `Fixed`, kept even while fading is switched off.
     kind: Fade,
     secs: f32,
+    strength: f32,
 }
 
 pub struct App {
@@ -576,6 +577,7 @@ impl App {
             fading: fade != Fade::Off,
             kind: if fade == Fade::Fixed { Fade::Fixed } else { Fade::Auto },
             secs: self.config.fade_secs,
+            strength: self.config.fade_strength,
         });
     }
 
@@ -638,9 +640,10 @@ impl App {
         });
         if save {
             let fade = if settings.fading { settings.kind } else { Fade::Off };
-            if (fade, settings.secs) != (self.config.fade, self.config.fade_secs) {
-                (self.config.fade, self.config.fade_secs) = (fade, settings.secs);
-                self.player.send(Cmd::Fade(fade, settings.secs));
+            let new = (fade, settings.secs, settings.strength);
+            if new != (self.config.fade, self.config.fade_secs, self.config.fade_strength) {
+                (self.config.fade, self.config.fade_secs, self.config.fade_strength) = new;
+                self.player.send(Cmd::Fade(new.0, new.1, new.2));
                 self.touch();
             }
             if settings.folder == settings.old_folder {
@@ -1114,25 +1117,39 @@ fn fade_settings(ui: &mut Ui, settings: &mut Settings) {
             }
         });
         ui.add_space(8.0);
-        // Same height either way, so the window doesn't jump.
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-        if settings.kind == Fade::Auto {
-            line(ui, "Skips silence and overlaps the quiet start and end of songs.", area.left(), area.center().y, area.width(), 13.0, DIM);
-            return;
-        }
-        let (least, most) = (1.0, 12.0);
         let bar = Rect::from_min_max(area.min + vec2(6.0, 3.0), area.max - vec2(104.0, 3.0));
-        let resp = slider(ui, "fade length", bar, (settings.secs - least) / (most - least), settings.fading);
-        label_for(&resp, "Fade length");
+        let auto = settings.kind == Fade::Auto;
+        let (least, most) = (1.0, 12.0);
+        let part = if auto { settings.strength } else { (settings.secs - least) / (most - least) };
+        let resp = slider(ui, "fade slider", bar, part, settings.fading);
+        label_for(&resp, if auto { "Fade strength" } else { "Fade length" });
         if (resp.dragged() || resp.is_pointer_button_down_on() || resp.clicked())
             && let Some(p) = resp.interact_pointer_pos()
         {
             let part = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-            settings.secs = ((least + part * (most - least)) * 2.0).round() / 2.0;
+            if auto {
+                settings.strength = (part * 20.0).round() / 20.0;
+            } else {
+                settings.secs = ((least + part * (most - least)) * 2.0).round() / 2.0;
+            }
         }
-        let unit = if settings.secs == 1.0 { "second" } else { "seconds" };
+        let (value, about) = if auto {
+            let name = match settings.strength {
+                s if s < 0.34 => "Gentle",
+                s if s < 0.67 => "Medium",
+                _ => "Strong",
+            };
+            let style = crate::fade::Style::of(settings.strength);
+            (name.to_string(), format!("Fades for {:.0} to {:.0} seconds, longer when songs end or start quietly.", style.shortest, style.longest))
+        } else {
+            let unit = if settings.secs == 1.0 { "second" } else { "seconds" };
+            (format!("{} {unit}", settings.secs), "Always fades for this long.".to_string())
+        };
         let color = if settings.fading { TEXT } else { DIM };
-        ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, format!("{} {unit}", settings.secs), FontId::proportional(13.0), color);
+        ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, value, FontId::proportional(13.0), color);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        line(ui, &about, row.left(), row.center().y, row.width(), 13.0, DIM);
     });
 }
 
