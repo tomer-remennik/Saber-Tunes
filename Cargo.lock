@@ -16,6 +16,7 @@ dependencies = [
  "sha1",
  "souvlaki",
  "windows-sys 0.61.2",
+ "winit",
  "winresource",
 ]
 

@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod covers;
+mod fade;
 mod icons;
 mod library;
 mod media;
@@ -45,6 +46,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             remember_window(cc);
+            // Before the window is first shown, or it opens with a light title bar.
+            if let Some(window) = cc.winit_window() {
+                dark_title_bar(window);
+            }
             let commands = player::commands();
             let (media, media_error) = match media::Media::new(window_handle(cc), commands.0.clone(), icon_file) {
                 Ok(m) => (Some(m), None),
@@ -52,11 +57,19 @@ fn main() -> eframe::Result {
                 Err(e) => (None, Some(format!("Keyboard media keys aren't available: {e}"))),
             };
             let ctx = cc.egui_ctx.clone();
-            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, move || ctx.request_repaint());
+            let (handle, thread) = player::spawn(commands, media, config.volume, config.shuffle, config.repeat, (config.fade, config.fade_secs), move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(cc, config, handle, thread, media_error)))
         }),
     )
 }
+
+/// Windows would otherwise colour the title bar by its own light or dark setting.
+#[cfg(windows)]
+pub fn dark_title_bar(window: &winit::window::Window) {
+    window.set_theme(Some(winit::window::Theme::Dark));
+}
+#[cfg(not(windows))]
+pub fn dark_title_bar<T>(_: &T) {}
 
 #[cfg(windows)]
 fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {

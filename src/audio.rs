@@ -2,6 +2,7 @@
 //! the device rate with a windowed-sinc filter (most maps are 44.1 kHz while
 //! Windows usually mixes at 48 kHz, and rodio's own converter is only linear).
 
+use crate::fade::{FadeOut, Faded, Mix, Song};
 use rodio::source::SeekError;
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 use std::io::Cursor;
@@ -17,6 +18,9 @@ pub struct Output {
     lost: Arc<AtomicBool>,
     /// Where in the song the current source started.
     base: Duration,
+    fade_out: Arc<FadeOut>,
+    /// The previous song while it fades out.
+    outgoing: Option<Player>,
 }
 
 pub enum LoadError {
@@ -34,8 +38,9 @@ impl Output {
             .map_err(|e| e.to_string())?
             .with_error_callback(move |e| {
                 use rodio::cpal::ErrorKind::*;
-                // Glitches and scheduling notices are harmless; anything else means reopen.
-                if !matches!(e.kind(), Xrun | RealtimeDenied) {
+                // Reopen for these. Other errors are often passing hiccups; the
+                // player notices by itself if the sound really stops.
+                if matches!(e.kind(), DeviceNotAvailable | StreamInvalidated | HostUnavailable) {
                     flag.store(true, Ordering::Relaxed);
                 }
             })
@@ -43,7 +48,7 @@ impl Output {
             .map_err(|e| e.to_string())?;
         sink.log_on_drop(false);
         let player = Player::connect_new(sink.mixer());
-        Ok(Self { sink, player, lost, base: Duration::ZERO })
+        Ok(Self { sink, player, lost, base: Duration::ZERO, fade_out: FadeOut::new(), outgoing: None })
     }
 
     pub fn is_lost(&self) -> bool {
@@ -55,21 +60,51 @@ impl Output {
         if self.is_lost() {
             return Err(LoadError::Device("Audio device was disconnected".into()));
         }
+        let (player, fade_out, length) = self.prepare(path, start, 0.0, volume)?;
+        if !play {
+            player.pause();
+        }
+        self.player.set_volume(0.0);
+        self.player = player;
+        self.fade_out = fade_out;
+        self.outgoing = None;
+        self.base = start;
+        Ok(length)
+    }
+
+    /// Start the next song while the current one fades out underneath.
+    pub fn mix_into(&mut self, path: &Path, mix: &Mix, volume: f32) -> Result<Option<Duration>, LoadError> {
+        let start = Duration::from_secs_f32(mix.next_from);
+        let (player, fade_out, length) = self.prepare(path, start, mix.fade_in, volume)?;
+        let rate = self.sink.config().sample_rate().get() as f32;
+        let base = self.base.as_secs_f32();
+        // A fade can't begin in the past, e.g. after seeking close to the end.
+        let from = (mix.fade_out_from - base).max(self.player.get_pos().as_secs_f32() + 0.01);
+        let len = (mix.fade_out_from + mix.fade_out - base - from).max(0.05);
+        self.fade_out.schedule((from * rate) as u64, (len * rate) as u64);
+        self.outgoing = Some(std::mem::replace(&mut self.player, player));
+        self.fade_out = fade_out;
+        self.base = start;
+        Ok(length)
+    }
+
+    /// A fresh Player per song, so there's no waiting for the old one to drain.
+    fn prepare(&self, path: &Path, start: Duration, fade_in: f32, volume: f32) -> Result<(Player, Arc<FadeOut>, Option<Duration>), LoadError> {
         // Read it all up front: no disk stalls while playing, and the game's
         // files are never held open.
         let bytes = std::fs::read(path).map_err(|e| LoadError::Song(e.to_string()))?;
-        let (source, length) = open_source(bytes, start, self.sink.config().sample_rate())
-            .map_err(LoadError::Song)?;
-        // A fresh Player per song avoids waiting for the old one to drain.
-        self.player.set_volume(0.0);
-        self.player = Player::connect_new(self.sink.mixer());
-        self.player.set_volume(volume);
-        if !play {
-            self.player.pause();
-        }
-        self.player.append(source);
-        self.base = start;
-        Ok(length)
+        let rate = self.sink.config().sample_rate();
+        let (source, length) = open_source(bytes, start, rate).map_err(LoadError::Song)?;
+        let fade_out = FadeOut::new();
+        let player = Player::connect_new(self.sink.mixer());
+        player.set_volume(volume);
+        player.append(Faded::new(source, (fade_in * rate.get() as f32) as u64, fade_out.clone()));
+        Ok((player, fade_out, length))
+    }
+
+    /// Everything that can be heard right now.
+    fn players(&self) -> impl Iterator<Item = &Player> {
+        std::iter::once(&self.player).chain(&self.outgoing)
     }
 
     pub fn position(&self) -> Duration {
@@ -79,10 +114,10 @@ impl Output {
         self.player.empty()
     }
     pub fn set_volume(&self, v: f32) {
-        self.player.set_volume(v);
+        self.players().for_each(|p| p.set_volume(v));
     }
     pub fn play(&self) {
-        self.player.play();
+        self.players().for_each(Player::play);
     }
     /// Pause with a very short fade so it doesn't click.
     pub fn pause(&self, volume: f32) {
@@ -90,26 +125,30 @@ impl Output {
             return;
         }
         for i in (0..6).rev() {
-            self.player.set_volume(volume * i as f32 / 6.0);
+            self.set_volume(volume * i as f32 / 6.0);
             std::thread::sleep(Duration::from_millis(6));
         }
-        self.player.pause();
+        self.players().for_each(Player::pause);
         std::thread::sleep(Duration::from_millis(10));
-        self.player.set_volume(volume);
+        self.set_volume(volume);
     }
 }
 
 type Boxed = Box<dyn Source + Send>;
 
-fn open_source(bytes: Vec<u8>, start: Duration, rate: SampleRate) -> Result<(Boxed, Option<Duration>), String> {
+pub fn decoder(bytes: Vec<u8>) -> Result<Song, String> {
     let len = bytes.len() as u64;
-    let mut dec = Decoder::builder()
+    Decoder::builder()
         .with_data(Cursor::new(bytes))
         .with_byte_len(len)
         .with_seekable(true)
         .with_gapless(true)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+fn open_source(bytes: Vec<u8>, start: Duration, rate: SampleRate) -> Result<(Boxed, Option<Duration>), String> {
+    let mut dec = decoder(bytes)?;
     let length = dec.total_duration();
     if !start.is_zero() {
         dec.try_seek(start).map_err(|e| e.to_string())?;

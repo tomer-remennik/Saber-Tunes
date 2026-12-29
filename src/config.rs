@@ -19,6 +19,17 @@ pub enum SortBy {
     Length,
 }
 
+/// How one song gives way to the next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Fade {
+    Off,
+    /// Overlap the quiet parts, however long they are.
+    #[default]
+    Auto,
+    /// Always the same length.
+    Fixed,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -26,6 +37,9 @@ pub struct Config {
     pub volume: f32,
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub fade: Fade,
+    /// Length of a fixed fade, in seconds.
+    pub fade_secs: f32,
     pub sort: SortBy,
     pub descending: bool,
     pub last_song: Option<PathBuf>,
@@ -44,6 +58,8 @@ impl Default for Config {
             volume: 0.6,
             shuffle: false,
             repeat: Repeat::All,
+            fade: Fade::Auto,
+            fade_secs: 5.0,
             sort: SortBy::Added,
             descending: true,
             last_song: None,

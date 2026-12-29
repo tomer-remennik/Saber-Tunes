@@ -12,6 +12,8 @@ pub struct Queue {
     /// The order they are played in: same as `order`, or shuffled.
     play: Vec<Arc<Song>>,
     cursor: Option<usize>,
+    /// The next shuffled round, once somebody has asked what comes next.
+    next_round: Option<Vec<Arc<Song>>>,
     pub shuffle: bool,
     pub repeat: Repeat,
     rng: u64,
@@ -20,7 +22,7 @@ pub struct Queue {
 impl Queue {
     pub fn new(shuffle: bool, repeat: Repeat) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Self { order: vec![], play: vec![], cursor: None, shuffle, repeat, rng: seed | 1 }
+        Self { order: vec![], play: vec![], cursor: None, next_round: None, shuffle, repeat, rng: seed | 1 }
     }
 
     pub fn current(&self) -> Option<&Arc<Song>> {
@@ -32,6 +34,7 @@ impl Queue {
     pub fn set_order(&mut self, order: Vec<Arc<Song>>) {
         let current = self.current().map(|s| s.audio.clone());
         self.order = order;
+        self.next_round = None;
         if self.shuffle && !self.play.is_empty() {
             let mut fresh: HashMap<PathBuf, Arc<Song>> = self.order.iter().map(|s| (s.audio.clone(), s.clone())).collect();
             self.play = self.play.iter().filter_map(|s| fresh.remove(&s.audio)).collect();
@@ -52,6 +55,7 @@ impl Queue {
 
     pub fn set_shuffle(&mut self, on: bool) {
         self.shuffle = on;
+        self.next_round = None;
         let current = self.current().map(|s| s.audio.clone());
         self.rebuild(current);
     }
@@ -88,17 +92,42 @@ impl Queue {
             return None;
         } else {
             if self.shuffle {
-                let last = self.current().cloned();
-                self.shuffle_from(0);
-                // Don't start the new round with the song that just ended.
-                if self.play.len() > 1 && last.is_some_and(|l| l.audio == self.play[0].audio) {
-                    let end = self.play.len() - 1;
-                    self.play.swap(0, end);
-                }
+                self.play = self.next_round.take().unwrap_or_else(|| self.new_round());
             }
             self.cursor = Some(0);
         }
         self.current().cloned()
+    }
+
+    /// What `next` would return, without going there.
+    pub fn upcoming(&mut self) -> Option<Arc<Song>> {
+        let next = self.cursor.map_or(0, |c| c + 1);
+        if next < self.play.len() {
+            return Some(self.play[next].clone());
+        }
+        if self.repeat == Repeat::Off || self.play.is_empty() {
+            return None;
+        }
+        if !self.shuffle {
+            return Some(self.play[0].clone());
+        }
+        if self.next_round.is_none() {
+            self.next_round = Some(self.new_round());
+        }
+        self.next_round.as_ref().map(|r| r[0].clone())
+    }
+
+    fn new_round(&mut self) -> Vec<Arc<Song>> {
+        let last = self.current().cloned();
+        let before = self.play.clone();
+        self.shuffle_from(0);
+        let mut round = std::mem::replace(&mut self.play, before);
+        // Don't start the new round with the song that just ended.
+        if round.len() > 1 && last.is_some_and(|l| l.audio == round[0].audio) {
+            let end = round.len() - 1;
+            round.swap(0, end);
+        }
+        round
     }
 
     pub fn previous(&mut self) -> Option<Arc<Song>> {
@@ -173,11 +202,20 @@ mod tests {
         let l = songs(50);
         q.set_order(l.clone());
         let mut round: Vec<_> = (0..50).map(|_| t(q.next())).collect();
+        let mut once = round.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), 50);
+        for _ in 0..120 {
+            let promised = t(q.upcoming());
+            assert_eq!(promised, t(q.next()));
+        }
+        while q.cursor != Some(49) {
+            q.next();
+        }
+        round[49] = t(q.current().cloned());
         let last = round[49].clone();
         assert_ne!(t(q.next()), last);
-        round.sort();
-        round.dedup();
-        assert_eq!(round.len(), 50);
         let here = t(q.next());
         assert!(q.select(&l[7]) && t(q.current().cloned()) == "7");
         if here != "7" {

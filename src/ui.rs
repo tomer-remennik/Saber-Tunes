@@ -1,4 +1,4 @@
-use crate::config::{self, Config, Repeat, SortBy};
+use crate::config::{self, Config, Fade, Repeat, SortBy};
 use crate::covers::Covers;
 use crate::icons::{self, Icon};
 use crate::library::{self, Index, Song};
@@ -34,10 +34,15 @@ enum Scan {
 }
 
 /// What is typed in the settings window; nothing applies until Save.
-#[derive(Default)]
 struct Settings {
     folder: String,
+    /// The folder as it was when the window opened.
+    old_folder: String,
     problem: Option<String>,
+    fading: bool,
+    /// `Auto` or `Fixed`, kept even while fading is switched off.
+    kind: Fade,
+    secs: f32,
 }
 
 pub struct App {
@@ -72,6 +77,7 @@ pub struct App {
     restore: bool,
     dirty_since: Option<Instant>,
     window_title: String,
+    focused: bool,
 }
 
 impl App {
@@ -87,6 +93,7 @@ impl App {
             seeking: None, muted_from: None,
             scroll_to_current: false, scroll_to_top: false, restore: true, dirty_since: None,
             window_title: String::new(),
+            focused: false,
             config,
         };
         if app.config.songs_folder.is_none() {
@@ -195,9 +202,13 @@ impl App {
         {
             self.folder_dialog = None;
             if let Some(folder) = picked {
-                let settings = self.settings.get_or_insert_default();
-                settings.folder = folder.display().to_string();
-                settings.problem = None;
+                if self.settings.is_none() {
+                    self.open_settings();
+                }
+                if let Some(settings) = &mut self.settings {
+                    settings.folder = folder.display().to_string();
+                    settings.problem = None;
+                }
             }
         }
     }
@@ -557,7 +568,15 @@ impl App {
 
     fn open_settings(&mut self) {
         let folder = self.config.songs_folder.as_deref().map(|f| library::game_folder(f).display().to_string()).unwrap_or_default();
-        self.settings = Some(Settings { folder, problem: None });
+        let fade = self.config.fade;
+        self.settings = Some(Settings {
+            old_folder: folder.clone(),
+            folder,
+            problem: None,
+            fading: fade != Fade::Off,
+            kind: if fade == Fade::Fixed { Fade::Fixed } else { Fade::Auto },
+            secs: self.config.fade_secs,
+        });
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -598,7 +617,9 @@ impl App {
                 Some(problem) => ui.label(RichText::new(problem).size(13.0).color(ACCENT)),
                 None => ui.label(RichText::new(" ").size(13.0)),
             };
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            fade_settings(ui, &mut settings);
+            ui.add_space(24.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 save |= ui.add(dialog_button("Save", true)).clicked();
                 cancel = ui.add(dialog_button("Cancel", false)).clicked();
@@ -616,6 +637,15 @@ impl App {
             });
         });
         if save {
+            let fade = if settings.fading { settings.kind } else { Fade::Off };
+            if (fade, settings.secs) != (self.config.fade, self.config.fade_secs) {
+                (self.config.fade, self.config.fade_secs) = (fade, settings.secs);
+                self.player.send(Cmd::Fade(fade, settings.secs));
+                self.touch();
+            }
+            if settings.folder == settings.old_folder {
+                return;
+            }
             match library::resolve(&settings.folder) {
                 Ok(songs) => return self.use_folder(ctx, songs),
                 Err(problem) => settings.problem = Some(problem),
@@ -813,7 +843,15 @@ impl App {
 
 impl eframe::App for App {
     /// Runs even while minimised, so the settings and window title stay right.
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Windows resets the title bar when its own colours change.
+        let focused = ctx.input(|i| i.focused);
+        if focused != self.focused {
+            self.focused = focused;
+            if let Some(window) = frame.winit_window() {
+                crate::dark_title_bar(&**window);
+            }
+        }
         self.poll();
         let state = self.player.state();
         if state.song.as_ref().map(|s| &s.audio) != self.config.last_song.as_ref() && state.song.is_some() {
@@ -1049,6 +1087,53 @@ fn slider(ui: &Ui, id: &str, r: Rect, value: f32, enabled: bool) -> Response {
         ui.painter().circle_filled(pos2(x, r.center().y), 6.0, TEXT);
     }
     resp
+}
+
+fn fade_settings(ui: &mut Ui, settings: &mut Settings) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Fade between songs", bold(14.0), TEXT);
+    let switch = Rect::from_min_max(pos2(row.right() - 42.0, row.top()), row.max);
+    let resp = ui.interact(switch, ui.scope_id().with("fade"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, settings.fading, "Fade between songs"));
+    let on = ui.ctx().animate_bool(resp.id, settings.fading);
+    ui.painter().rect_filled(switch, 12.0, TRACK.lerp_to_gamma(ACCENT, on));
+    ui.painter().circle_filled(pos2(egui::lerp(switch.left() + 12.0..=switch.right() - 12.0, on), switch.center().y), 9.0, TEXT);
+    if resp.has_focus() {
+        icons::focus_ring(ui.painter(), switch, TEXT);
+    }
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        settings.fading = !settings.fading;
+    }
+    ui.add_space(8.0);
+    ui.add_enabled_ui(settings.fading, |ui| {
+        ui.horizontal(|ui| {
+            for (kind, name) in [(Fade::Auto, "Automatic"), (Fade::Fixed, "Fixed length")] {
+                if ui.add(dialog_button(name, settings.kind == kind)).clicked() {
+                    settings.kind = kind;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        // Same height either way, so the window doesn't jump.
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        if settings.kind == Fade::Auto {
+            line(ui, "Skips silence and overlaps the quiet start and end of songs.", area.left(), area.center().y, area.width(), 13.0, DIM);
+            return;
+        }
+        let (least, most) = (1.0, 12.0);
+        let bar = Rect::from_min_max(area.min + vec2(6.0, 3.0), area.max - vec2(104.0, 3.0));
+        let resp = slider(ui, "fade length", bar, (settings.secs - least) / (most - least), settings.fading);
+        label_for(&resp, "Fade length");
+        if (resp.dragged() || resp.is_pointer_button_down_on() || resp.clicked())
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let part = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+            settings.secs = ((least + part * (most - least)) * 2.0).round() / 2.0;
+        }
+        let unit = if settings.secs == 1.0 { "second" } else { "seconds" };
+        let color = if settings.fading { TEXT } else { DIM };
+        ui.painter().text(area.right_center(), Align2::RIGHT_CENTER, format!("{} {unit}", settings.secs), FontId::proportional(13.0), color);
+    });
 }
 
 fn dialog_button(text: &str, primary: bool) -> egui::Button<'_> {

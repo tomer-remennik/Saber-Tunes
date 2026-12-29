@@ -2,10 +2,13 @@
 //! controls, so music keeps going whatever the window is doing.
 
 use crate::audio::{LoadError, Output};
-use crate::config::Repeat;
+use crate::config::{Fade, Repeat};
+use crate::fade::{Edges, Mix};
 use crate::library::Song;
 use crate::media::Media;
 use crate::queue::Queue;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +29,9 @@ pub enum Cmd {
     Volume(f32),
     Shuffle(bool),
     Repeat(Repeat),
+    Fade(Fade, f32),
+    /// Where a song's music starts and ends, measured in the background.
+    Edges(PathBuf, Option<Edges>),
     Quit,
 }
 
@@ -74,21 +80,41 @@ pub fn spawn(
     volume: f32,
     shuffle: bool,
     repeat: Repeat,
+    fade: (Fade, f32),
     wake: impl Fn() + Send + 'static,
 ) -> (Handle, std::thread::JoinHandle<()>) {
     let state = Arc::new(Mutex::new(State {
         song: None, playing: false, secs: 0.0, shuffle, repeat, error: None, position: 0.0, at: Instant::now(),
     }));
+    let measure = measurer(tx.clone());
     let handle = Handle { tx, state: state.clone() };
     let core = Core {
         rx, state, media, wake: Box::new(wake),
         queue: Queue::new(shuffle, repeat),
         volume, out: None, song: None, secs: 0.0, position: Duration::ZERO, playing: false, loaded: false,
         paused_at: Instant::now(),
+        fade, measure, edges: HashMap::new(), mix_at: None, last_moved: (Duration::ZERO, Instant::now()),
     };
     let thread = std::thread::Builder::new().name("player".into()).spawn(move || core.run()).expect("player thread");
     (handle, thread)
 }
+
+/// Measures songs one at a time, off the playback thread.
+fn measurer(tx: Sender<Cmd>) -> Sender<PathBuf> {
+    let (ask, asked) = channel::<PathBuf>();
+    std::thread::spawn(move || {
+        while let Ok(path) = asked.recv() {
+            let edges = Edges::measure(&path);
+            if tx.send(Cmd::Edges(path, edges)).is_err() {
+                return;
+            }
+        }
+    });
+    ask
+}
+
+/// Reopen the sound device when playback stands still this long.
+const STUCK_AFTER: Duration = Duration::from_millis(1500);
 
 /// Release the sound device after being paused this long, so the PC can sleep.
 const RELEASE_AFTER: Duration = Duration::from_secs(15);
@@ -108,13 +134,23 @@ struct Core {
     /// Whether `out` currently holds `song`.
     loaded: bool,
     paused_at: Instant,
+    fade: (Fade, f32),
+    measure: Sender<PathBuf>,
+    /// Measured songs; `None` while waiting or when it didn't work.
+    edges: HashMap<PathBuf, Option<Edges>>,
+    /// Position at which the next song comes in, when known.
+    mix_at: Option<f32>,
+    /// Last playback position and when it was first seen.
+    last_moved: (Duration, Instant),
 }
 
 impl Core {
     fn run(mut self) {
         loop {
             let wait = if self.playing {
-                Duration::from_millis(50)
+                // Wake up right on time for a fade.
+                let left = self.mix_at.map_or(1.0, |at| at - self.now().as_secs_f32());
+                Duration::from_secs_f32(left.clamp(0.002, 0.05))
             } else if self.out.is_some() {
                 Duration::from_secs(1)
             } else {
@@ -184,6 +220,10 @@ impl Core {
                 self.queue.repeat = r;
                 self.publish(None);
             }
+            Cmd::Fade(fade, secs) => self.fade = (fade, secs),
+            Cmd::Edges(path, edges) => {
+                self.edges.insert(path, edges);
+            }
             Cmd::Quit => {}
         }
     }
@@ -197,11 +237,18 @@ impl Core {
 
     fn tick(&mut self) {
         let Some(out) = &self.out else { return };
-        if out.is_lost() {
+        let now = out.position();
+        if !self.playing || !self.loaded || now != self.last_moved.0 {
+            self.last_moved = (now, Instant::now());
+        }
+        // While playing, a position that stands still means a dead device.
+        let stuck = self.last_moved.1.elapsed() > STUCK_AFTER && !out.finished();
+        if out.is_lost() || stuck {
             // Headphones unplugged or another default device chosen: carry on there.
             self.position = self.now();
             self.loaded = false;
             self.out = None;
+            self.last_moved.1 = Instant::now();
             if self.playing {
                 std::thread::sleep(Duration::from_millis(200));
                 self.load_and_play();
@@ -212,11 +259,54 @@ impl Core {
                 Some(s) => self.start(s),
                 None => self.stop_at_end(),
             }
+        } else if self.playing && self.loaded {
+            self.fade_when_due();
         } else if !self.playing && self.paused_at.elapsed() > RELEASE_AFTER {
             self.position = self.now();
             self.loaded = false;
             self.out = None;
         }
+    }
+
+    fn fade_when_due(&mut self) {
+        self.mix_at = None;
+        let (fade, secs) = self.fade;
+        let Some(song) = self.song.clone().filter(|_| fade != Fade::Off) else { return };
+        let next = if self.queue.repeat == Repeat::One { Some(song.clone()) } else { self.queue.upcoming() };
+        let Some(next) = next else { return };
+        let (Some(ends), Some(starts)) = (self.edges_of(&song.audio), self.edges_of(&next.audio)) else { return };
+        let Some(mix) = Mix::plan(fade, secs, &ends, &starts) else { return };
+        if self.now().as_secs_f32() < mix.at {
+            self.mix_at = Some(mix.at);
+            return;
+        }
+        if self.queue.repeat != Repeat::One {
+            self.queue.next();
+        }
+        let Some(out) = &mut self.out else { return };
+        match out.mix_into(&next.audio, &mix, gain(self.volume)) {
+            Ok(length) => {
+                self.secs = length.map_or(next.secs, |l| l.as_secs_f32());
+                self.song = Some(next);
+                self.announce_song();
+                self.publish(None);
+            }
+            // Let the usual path deal with a broken song or device.
+            Err(_) => self.start(next),
+        }
+    }
+
+    /// Known edges of a song, or start finding them.
+    fn edges_of(&mut self, path: &Path) -> Option<Edges> {
+        if let Some(known) = self.edges.get(path) {
+            return *known;
+        }
+        if self.edges.len() > 500 {
+            self.edges.clear();
+        }
+        self.edges.insert(path.to_path_buf(), None);
+        let _ = self.measure.send(path.to_path_buf());
+        None
     }
 
     fn start(&mut self, song: Arc<Song>) {
