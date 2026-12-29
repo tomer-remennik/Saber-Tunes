@@ -66,3 +66,5 @@ and [SongCore](https://github.com/Kylemc1413/SongCore). No code is copied from t
 
 The bundled [Inter](https://rsms.me/inter) font is under the SIL Open Font
 License 1.1, see `assets/Inter-LICENSE.txt`. Not affiliated with Beat Games.
+
+This project was completely vibecoded, I published it as I know others wanted something like this too :)
