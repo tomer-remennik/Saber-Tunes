@@ -1,17 +1,36 @@
 # SaberTunes
 
-A small native Windows music player for Beat Saber custom songs. It does what
-BeatSaberPlus' Menu Music does in the menu, without the game running.
+A small native music player for Beat Saber custom songs, for Windows and Linux.
+It does what BeatSaberPlus' Menu Music does in the menu, without the game running.
 
 It only reads the game folder. Settings and the song index live in
-`%LOCALAPPDATA%\SaberTunes`; delete that folder and the .exe to uninstall.
+`%LOCALAPPDATA%\SaberTunes` on Windows and `~/.local/share/SaberTunes` on Linux.
 
 ## Setup
 
-Run `SaberTunes.exe`. It looks for Beat Saber in the usual BSManager and Steam
-folders. If it picks the wrong one, or finds none, open Settings (top right) and
-enter the folder that has `Beat Saber.exe` in it, for example
-`C:\Users\you\BSManager\BSInstances\1.40.8`.
+Download the latest version from the
+[releases page](https://github.com/tomer-remennik/Saber-Tunes/releases/latest).
+
+**Windows:** run `SaberTunes.exe`. There is nothing to install. To uninstall,
+delete it and the settings folder above.
+
+**Linux (x86_64):** unpack `SaberTunes-linux-x86_64.tar.gz` and add it to your
+app menu:
+
+```
+tar xzf SaberTunes-linux-x86_64.tar.gz
+./SaberTunes/install.sh
+```
+
+This installs for your user only, without root. You can also just run
+`./SaberTunes/SaberTunes`. To uninstall, run `./SaberTunes/install.sh --remove`
+and delete the settings folder above.
+
+SaberTunes looks for Beat Saber in the usual BSManager and Steam folders,
+including Flatpak Steam. If it picks the wrong one, or finds none, open Settings
+(top right) and enter the folder that has `Beat Saber.exe` in it, for example
+`C:\Users\you\BSManager\BSInstances\1.40.8` or
+`/home/you/.local/share/Steam/steamapps/common/Beat Saber`.
 
 ## Playlists
 
@@ -38,7 +57,9 @@ and changed playlists; so does starting the app.
 ## Build it yourself
 
 Install Rust 1.95 or newer from https://rustup.rs, then run
-`cargo build --release`. The program ends up in `target\release\SaberTunes.exe`.
+`cargo build --release`. The program ends up in `target/release`. On Linux you
+also need the ALSA headers and pkg-config first (`sudo apt install
+libasound2-dev pkg-config` on Debian and Ubuntu).
 
 Two tests need real maps and are skipped without them. Point
 `SABERTUNES_TEST_DIR` (decoding and seeking) or `SABERTUNES_HASH_DIR` (playlist
@@ -51,8 +72,9 @@ hashes) at a `CustomLevels` folder to run them.
 - `src/queue.rs` decides what plays next (order, shuffle, loop)
 - `src/player.rs` is the playback thread
 - `src/audio.rs` decodes, resamples and outputs sound
-- `src/media.rs` is keyboard media keys and the Windows media flyout
+- `src/media.rs` is keyboard media keys and the system's media controls
 - `src/ui.rs`, `src/icons.rs`, `src/covers.rs` are the window
+- `linux/` is the Linux installer and app menu entry
 
 ## Credits
 
